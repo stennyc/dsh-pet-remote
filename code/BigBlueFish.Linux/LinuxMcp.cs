@@ -68,7 +68,17 @@ internal sealed partial class LinuxPetWindow
         catch (IOException) { return new(material.Text + "\n本轮未取得有效前台截图，按已有情境自然关心主人。"); }
     }
 
-    void ConfigureAgent() { UpdateAgentPowerPolicy(); agent?.Configure(Preferences.AgentHarnessId, new(Preferences.AgentEnabled, Preferences.PuppetMode, Preferences.AgentDailySpeech)); if (!AgentDailyActive) nextWarmup = DateTime.MinValue; }
+    void ConfigureAgent() { UpdateAgentPowerPolicy(); agent?.Configure(Preferences.AgentHarnessId, new(Preferences.AgentEnabled, Preferences.PuppetMode, Preferences.AgentDailySpeech)); RefreshRemoteMcpEndpoint(); if (!AgentDailyActive) nextWarmup = DateTime.MinValue; }
+    // The remote MCP endpoint (docs/REMOTE-ACP-PROTOCOL.md §4) listens only while a remote
+    // harness is selected and a shared token is configured.
+    void RefreshRemoteMcpEndpoint()
+    {
+        if (mcpServer == null) return;
+        var harness = HarnessCatalog.All.FirstOrDefault(h => h.Id == Preferences.AgentHarnessId);
+        if (harness is { IsRemote: true } && !string.IsNullOrEmpty(Preferences.RemoteToken))
+            mcpServer.StartMcpWebSocket(Preferences.RemoteMcpPort, Preferences.RemoteMcpPublic, Preferences.RemoteToken);
+        else mcpServer.StopMcpWebSocket();
+    }
     bool agentPowerPaused;
     void UpdateAgentPowerPolicy()
     {
@@ -98,7 +108,9 @@ internal sealed partial class LinuxPetWindow
         if (agent == null)
         {
             var coordinator = new AgentCoordinator(Path.Combine(Environment.CurrentDirectory, "agent"), Path.Combine(AppContext.BaseDirectory, "BigBlueFish.Mcp"), agentPipe, RequestAgentPermission,
-                App.Args.Contains("--test-mode") ? Path.Combine(Environment.CurrentDirectory, "agent-test-workspace") : null);
+                App.Args.Contains("--test-mode") ? Path.Combine(Environment.CurrentDirectory, "agent-test-workspace") : null,
+                () => new RemoteAgentSettings(Preferences.RemoteEndpointUrl, Preferences.RemoteSshHost, Preferences.RemoteToken,
+                    Preferences.RemoteCwd, Preferences.RemoteMcpUrl, Preferences.RemoteMcpShim, Preferences.RemoteMcpPort, Preferences.RemoteMcpPublic));
             agent = coordinator;
             coordinator.Notice += notice => Dispatcher.UIThread.Post(() => {
                 if (agent == coordinator && coordinator.CanDisplayNotice(notice)) SayExternal(notice.Text);
@@ -110,7 +122,7 @@ internal sealed partial class LinuxPetWindow
         ConfigureAgent();
         if (AgentDailyActive) brain.Stop();
     }
-    void StopMcp() { consentWindow?.Close(); mcpInput?.Close(); agent?.Dispose(); agent = null; mcpServer?.Dispose(); mcpServer = null; externalActions.Clear(); nextExternalText = null; }
+    void StopMcp() { consentWindow?.Close(); mcpInput?.Close(); agent?.Dispose(); agent = null; mcpServer?.StopMcpWebSocket(); mcpServer?.Dispose(); mcpServer = null; externalActions.Clear(); nextExternalText = null; }
     void PublishInteraction(string kind, object detail)
     {
         DiagnosticLog.Write(DiagnosticEvent.Interaction, kind: kind);

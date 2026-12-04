@@ -13,6 +13,7 @@ public static class ControlTools
     public const string DailySpeechDescription = "日常关心触发后，由 Agent 编写鱼鱼要说的话。";
     public const string BehaviorControlDescription = "由 Agent 决定何时关心主人、如何切换动作；没有安排时，鱼鱼保持待机。上一个开关决定由 Agent 还是本地模型编写日常吐字。";
     public const string PuppetWarning = "开启后，鱼鱼会暂停自己的日常关心计时和动作切换，保持待机，等待 Agent 安排。如果 Agent 关闭或断开，需关闭此开关，才能恢复鱼鱼自己的日常关心与动作安排。";
+    public const string RemotePrivacyWarning = "远程连接下，鱼鱼所在机器的前台窗口截图、屏幕截图与设置将经过你所配置的远程端点（桥与 MCP 回调）送往远端 Agent，远端 Agent 的回复经同一链路回来。端点地址与共享令牌只对持有者保密；对外发布（0.0.0.0）必须置于 TLS 前端（wss://），仅可信内网可走明文。请只连接你自己控制的远端。";
     // macOS $TMPDIR is long and its domain sockets allow only 104 characters, so the socket gets a short absolute path there.
     public static string PipeName => (OperatingSystem.IsMacOS() ? "/tmp/bbf-" : "BigBlueFish.Control.") + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)))).Substring(0, 20);

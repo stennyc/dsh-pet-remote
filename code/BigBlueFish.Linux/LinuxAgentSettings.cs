@@ -22,11 +22,45 @@ internal sealed partial class LinuxPetWindow
         {
             refreshing = true;
             select.ItemsSource = HarnessCatalog.All.OrderByDescending(h => adapters.FindExecutable(h) != null)
-                .Select(h => new ComboBoxItem { Content = h.Name + (adapters.FindExecutable(h) == null ? h.Id == "antigravity" ? " · 连接时准备官方组件" : " · 未检测到" : " · 已检测到"), Tag = h.Id }).ToArray();
+                .Select(h => new ComboBoxItem { Content = h.Name + (h.IsRemote ? " · 远程" : adapters.FindExecutable(h) == null ? h.Id == "antigravity" ? " · 连接时准备官方组件" : " · 未检测到" : " · 已检测到"), Tag = h.Id }).ToArray();
             select.SelectedItem = select.Items.OfType<ComboBoxItem>().FirstOrDefault(x => (string?)x.Tag == Preferences.AgentHarnessId);
             refreshing = false;
         }
         Detect(); extra.Children.Add(select);
+        var remoteBlock = new StackPanel { Spacing = 6, IsVisible = false }; extra.Children.Add(remoteBlock);
+        void AddRemoteSettings()
+        {
+            remoteBlock.Children.Clear();
+            bool remote = HarnessCatalog.Get(Preferences.AgentHarnessId).IsRemote;
+            remoteBlock.IsVisible = remote;
+            if (!remote) return;
+            remoteBlock.Children.Add(new TextBlock { Text = "远程连接 · " + HarnessCatalog.Get(Preferences.AgentHarnessId).Name, FontWeight = Avalonia.Media.FontWeight.SemiBold });
+            remoteBlock.Children.Add(Paragraph(ControlTools.RemotePrivacyWarning));
+            TextBox Field(string label, string value, Action<string> commit, bool integer = false)
+            {
+                var box = new TextBox { Text = value };
+                box.LostFocus += (_, _) =>
+                {
+                    string v = (box.Text ?? "").Trim();
+                    if (integer) { int p; if (!int.TryParse(v, out p) || p is not (> 0 and < 65536)) { box.Text = value; return; } }
+                    commit(v); Save(); ConfigureAgent();
+                };
+                remoteBlock.Children.Add(Paragraph(label));
+                remoteBlock.Children.Add(box);
+                return box;
+            }
+            Field("WSS 端点（远端 bbf-remote 桥，如 ws://127.0.0.1:9742 或 wss://host:9742）", Preferences.RemoteEndpointUrl, v => Preferences.RemoteEndpointUrl = v);
+            Field("SSH 主机（非空则改走 SSH stdio 后备，如 user@host）", Preferences.RemoteSshHost, v => Preferences.RemoteSshHost = v);
+            Field("共享令牌（两端一致的 256-bit 十六进制，可用 bbf-remote.js acp-bridge --generate 生成）", Preferences.RemoteToken, v => Preferences.RemoteToken = v);
+            Field("远端工作目录", Preferences.RemoteCwd, v => Preferences.RemoteCwd = v);
+            Field("MCP 回调端点（远端 Agent 连回鱼鱼的地址，如 ws://fish-host:9743/mcp）", Preferences.RemoteMcpUrl, v => Preferences.RemoteMcpUrl = v);
+            Field("MCP 中继命令（远端机上的 bbf-remote mcp-shim）", Preferences.RemoteMcpShim, v => Preferences.RemoteMcpShim = v);
+            Field("MCP 回调监听端口（鱼鱼本机）", Preferences.RemoteMcpPort.ToString(), v => Preferences.RemoteMcpPort = int.Parse(v), true);
+            var publicBind = new CheckBox { Content = "对外发布（监听 0.0.0.0；必须配 TLS 前端走 wss）", IsChecked = Preferences.RemoteMcpPublic };
+            publicBind.Click += (_, _) => { Preferences.RemoteMcpPublic = publicBind.IsChecked == true; Save(); ConfigureAgent(); };
+            remoteBlock.Children.Add(publicBind);
+        }
+        AddRemoteSettings();
         var buttons = new WrapPanel(); buttons.Children.Add(ActionButton("重新检测", () => { HarnessEnvironment.Refresh(); HarnessDesktopLocator.Refresh(); Detect(); }));
         buttons.Children.Add(ActionButton("安装与登录说明", () => OpenUrl(HarnessCatalog.Get(Preferences.AgentHarnessId).Website)));
         extra.Children.Add(buttons);
@@ -57,13 +91,13 @@ internal sealed partial class LinuxPetWindow
             if (select.SelectedItem is ComboBoxItem { Tag: "antigravity" } selected)
                 selected.Content = "Antigravity CLI" + (adapters.FindExecutable(HarnessCatalog.Get("antigravity")) == null ? " · 连接时准备官方组件" : " · 已检测到");
             state.Text = Preferences.AiPausedOnBattery ? "电池供电 · 鱼鱼的 AI 功能已暂停" : (agent?.Status ?? "尚未连接") + "\n" + (agent?.Detail ?? "选择后连接，双击鱼鱼即可对话。");
-            details.Text = $"程序：{agent?.ExecutablePath}\n版本：{agent?.Version}\n模型：{agent?.CurrentModel}\n对话编号：{agent?.SessionId}\n内部工具连接：{mcpServer?.Connections ?? 0}\n点击响应：{Preferences.AgentRespondToClick}；拖动响应：{Preferences.AgentRespondToDrag}（可由 Agent 调整）";
+            details.Text = $"程序：{agent?.ExecutablePath}\n版本：{agent?.Version}\n模型：{agent?.CurrentModel}\n对话编号：{agent?.SessionId}\n内部工具连接：{mcpServer?.Connections ?? 0}\n远程 MCP 端点连接：{mcpServer?.WsConnections ?? 0}\n点击响应：{Preferences.AgentRespondToClick}；拖动响应：{Preferences.AgentRespondToDrag}（可由 Agent 调整）";
             wake.Text = Preferences.PuppetMode && Preferences.AgentDailySpeech ? "下一次日常关心：" + (agent?.NextWake ?? "等待 Agent 安排")
                 : Preferences.PuppetMode ? "Agent 安排日常关心的时机，本地模型负责吐字。下一次关心：" + (agent?.NextWake ?? "等待 Agent 预约") : Preferences.AgentDailySpeech ? "鱼鱼决定何时关心主人，Agent 编写关心的话。" : "鱼鱼按自己的节奏关心主人，日常说话使用内置模型。";
             if (Preferences.AiPausedOnBattery) wake.Text = "鱼鱼的 AI 功能已按供电设置暂停，插电后恢复。";
             else if (Preferences.PuppetMode && agent?.Connected != true) wake.Text += "\nAgent 未连接，鱼鱼保持待机；关闭第二个开关可恢复鱼鱼自己的安排。";
         }
-        select.SelectionChanged += (_, _) => { if (!refreshing && select.SelectedItem is ComboBoxItem { Tag: string id }) { Preferences.AgentHarnessId = id; ConfigureAgent(); Save(); } };
+        select.SelectionChanged += (_, _) => { if (!refreshing && select.SelectedItem is ComboBoxItem { Tag: string id }) { Preferences.AgentHarnessId = id; ConfigureAgent(); Save(); AddRemoteSettings(); } };
         daily.Click += (_, _) => { Preferences.AgentDailySpeech = daily.IsChecked == true; ApplySettings(); Refresh(); };
         puppet.Click += async (_, _) => { bool on = puppet.IsChecked == true; if (on && !await Confirm(ControlTools.BehaviorControlTitle, ControlTools.PuppetWarning, "了解并开启")) { puppet.IsChecked = false; return; } SetPuppet(on); Save(); Refresh(); };
         enabled.Click += async (_, _) => {

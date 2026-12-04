@@ -38,7 +38,7 @@
     <EmbeddedResource Include="assets/regions/world-regions.json" />
     <EmbeddedResource Include="assets/regions/world-countries.json" />
   </ItemGroup>
-  <Target Name="EnsureGpuAnimationDecoder" BeforeTargets="PrepareForBuild">
+  <Target Name="EnsureGpuAnimationDecoder" BeforeTargets="PrepareForBuild" Condition="'$(SkipMediaSetup)' != 'true'">
     <Exec Command="powershell.exe -NoProfile -NonInteractive -File &quot;$(MSBuildProjectDirectory)/../../tools/Setup-Gstreamer.ps1&quot;" />
     <ItemGroup><Content Include="media/gstreamer/**/*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" /></ItemGroup>
   </Target>

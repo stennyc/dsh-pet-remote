@@ -15,10 +15,42 @@ public sealed class ControlServer : IDisposable
     private readonly ConcurrentQueue<object> recent = new();
     private readonly string pipe;
     private long nextSession, sequence;
+    private McpWsListener? mcpWebSocket;
+    private int mcpWsPort;
+    private bool mcpWsPublic;
+    private string mcpWsToken = "";
     public string? LastConnectionError { get; private set; }
     public int Connections => sessions.Values.Count(s => s.Initialized && !s.Closed);
+    public int WsConnections => mcpWebSocket?.Connections ?? 0;
+    public int WsPort => mcpWebSocket?.Port ?? 0;
     public ControlServer(Func<string, JsonElement, CancellationToken, Task<object>> execute, string? pipeName = null)
     { this.execute = execute; pipe = pipeName ?? ControlTools.PipeName; _ = Task.Run(Accept); }
+
+    /// <summary>Remote MCP endpoint (docs/REMOTE-ACP-PROTOCOL.md §4): bbf-remote mcp-shim connects back here.
+    /// No-op when the port, bind, and token are unchanged; rebinds when any of them move.</summary>
+    public void StartMcpWebSocket(int port, bool publicBind, string token)
+    {
+        if (mcpWebSocket != null && port == mcpWsPort && publicBind == mcpWsPublic && token == mcpWsToken) return;
+        StopMcpWebSocket();
+        try
+        {
+            mcpWebSocket = new McpWsListener(this, port, publicBind, token);
+            mcpWsPort = port; mcpWsPublic = publicBind; mcpWsToken = token;
+        }
+        catch (Exception e) { mcpWebSocket = null; LastConnectionError = "MCP WS 端点未能监听 " + port + "：" + e.Message; }
+    }
+    public void StopMcpWebSocket()
+    {
+        mcpWebSocket?.Dispose();
+        mcpWebSocket = null;
+    }
+    internal void AttachStream(Stream stream)
+    {
+        var id = Interlocked.Increment(ref nextSession);
+        var session = new Session(this, stream, lifetime.Token);
+        sessions[id] = session;
+        _ = RunSession(id, session);
+    }
     private async Task Accept()
     {
         while (!lifetime.IsCancellationRequested)
@@ -57,6 +89,7 @@ public sealed class ControlServer : IDisposable
     {
         if (lifetime.IsCancellationRequested) return;
         lifetime.Cancel(); foreach (var session in sessions.Values) session.Dispose();
+        StopMcpWebSocket();
     }
     private sealed class Session : IDisposable
     {

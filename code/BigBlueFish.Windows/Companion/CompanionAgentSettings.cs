@@ -32,12 +32,47 @@ public partial class MainWindow
             updating = true; select.Items.Clear();
             foreach (var h in HarnessCatalog.All.OrderByDescending(h => adapters.FindExecutable(h) != null))
             {
-                var item = new ComboBoxItem { Content = h.Name + (adapters.FindExecutable(h) == null ? h.Id == "antigravity" ? " · 连接时准备官方组件" : " · 未检测到" : " · 已检测到"), Tag = h.Id };
+                var item = new ComboBoxItem { Content = h.Name + (h.IsRemote ? " · 远程" : adapters.FindExecutable(h) == null ? h.Id == "antigravity" ? " · 连接时准备官方组件" : " · 未检测到" : " · 已检测到"), Tag = h.Id };
                 select.Items.Add(item); if (h.Id == preferences.AgentHarnessId) select.SelectedItem = item;
             }
             updating = false;
         }
         Detect(); extra.Children.Add(select);
+        var remoteBlock = new StackPanel { Margin = new(0, 10, 0, 0) };
+        extra.Children.Add(remoteBlock);
+        void AddRemoteSettings()
+        {
+            remoteBlock.Children.Clear();
+            if (!HarnessCatalog.Get(preferences.AgentHarnessId).IsRemote) return;
+            remoteBlock.Children.Add(new TextBlock { Text = "远程连接 · " + HarnessCatalog.Get(preferences.AgentHarnessId).Name, FontWeight = FontWeights.SemiBold, Margin = new(0, 0, 0, 4) });
+            remoteBlock.Children.Add(ModernUI.Text(ControlTools.RemotePrivacyWarning));
+            TextBox Field(string label, string value, Action<string> commit, bool integer = false)
+            {
+                var box = new TextBox { Text = value, Margin = new(0, 2, 0, 6) };
+                box.LostFocus += (_, _) =>
+                {
+                    string v = box.Text.Trim();
+                    if (integer) { int p; if (!int.TryParse(v, out p) || p is not (> 0 and < 65536)) { box.Text = value; return; } }
+                    commit(v); SaveCompanion(); ConfigureAgent();
+                };
+                var panel = new StackPanel();
+                panel.Children.Add(new TextBlock { Text = label, Foreground = Brushes.SlateGray, FontSize = 12, Margin = new(0, 4, 0, 0) });
+                panel.Children.Add(box);
+                remoteBlock.Children.Add(panel);
+                return box;
+            }
+            Field("WSS 端点（远端 bbf-remote 桥，如 ws://127.0.0.1:9742 或 wss://host:9742）", preferences.RemoteEndpointUrl, v => preferences.RemoteEndpointUrl = v);
+            Field("SSH 主机（非空则改走 SSH stdio 后备，如 user@host）", preferences.RemoteSshHost, v => preferences.RemoteSshHost = v);
+            Field("共享令牌（两端一致的 256-bit 十六进制，可用 bbf-remote.js acp-bridge --generate 生成）", preferences.RemoteToken, v => preferences.RemoteToken = v);
+            Field("远端工作目录", preferences.RemoteCwd, v => preferences.RemoteCwd = v);
+            Field("MCP 回调端点（远端 Agent 连回鱼鱼的地址，如 ws://fish-host:9743/mcp）", preferences.RemoteMcpUrl, v => preferences.RemoteMcpUrl = v);
+            Field("MCP 中继命令（远端机上的 bbf-remote mcp-shim，如 node /home/user/.bigbluefish/bbf-remote.js mcp-shim）", preferences.RemoteMcpShim, v => preferences.RemoteMcpShim = v);
+            Field("MCP 回调监听端口（鱼鱼本机）", preferences.RemoteMcpPort.ToString(), v => preferences.RemoteMcpPort = int.Parse(v), true);
+            var publicBind = new CheckBox { Content = "对外发布（监听 0.0.0.0；必须配 TLS 前端走 wss）", IsChecked = preferences.RemoteMcpPublic, Margin = new(0, 4, 0, 0) };
+            publicBind.Click += (_, _) => { preferences.RemoteMcpPublic = publicBind.IsChecked == true; SaveCompanion(); ConfigureAgent(); };
+            remoteBlock.Children.Add(publicBind);
+        }
+        AddRemoteSettings();
         var detectRow = new WrapPanel();
         detectRow.Children.Add(ModernUI.Button("重新检测", () => { HarnessEnvironment.Refresh(); HarnessDesktopLocator.Refresh(); Detect(); }));
         detectRow.Children.Add(ModernUI.Button("安装与登录说明", () => {
@@ -74,7 +109,7 @@ public partial class MainWindow
                 selected.Content = "Antigravity CLI" + (adapters.FindExecutable(HarnessCatalog.Get("antigravity")) == null ? " · 连接时准备官方组件" : " · 已检测到");
             state.Text = preferences.AiPausedOnBattery ? "电池供电 · 鱼鱼的 AI 功能已暂停" : agent?.Status ?? "尚未连接";
             description.Text = agent?.Detail ?? "选择已安装的 Harness，连接后双击鱼鱼即可对话。";
-            details.Text = $"程序：{agent?.ExecutablePath ?? "尚未启动"}\nAgent 版本：{agent?.Version}\n模型：{agent?.CurrentModel}\n对话编号：{agent?.SessionId}\n内部工具连接：{mcpServer?.Connections ?? 0}\n输入会发起对话；点击响应：{preferences.AgentRespondToClick}；拖动响应：{preferences.AgentRespondToDrag}（可由 Agent 调整）";
+            details.Text = $"程序：{agent?.ExecutablePath ?? "尚未启动"}\nAgent 版本：{agent?.Version}\n模型：{agent?.CurrentModel}\n对话编号：{agent?.SessionId}\n内部工具连接：{mcpServer?.Connections ?? 0}\n远程 MCP 端点连接：{mcpServer?.WsConnections ?? 0}\n输入会发起对话；点击响应：{preferences.AgentRespondToClick}；拖动响应：{preferences.AgentRespondToDrag}（可由 Agent 调整）";
             wake.Text = preferences.PuppetMode && preferences.AgentDailySpeech
                 ? "下一次日常关心：" + (agent?.NextWake ?? "等待 Agent 安排")
                 : preferences.PuppetMode ? "Agent 安排日常关心的时机，本地模型负责吐字。下一次关心：" + (agent?.NextWake ?? "等待 Agent 预约") : preferences.AgentDailySpeech ? "鱼鱼决定何时关心主人，Agent 编写关心的话。" : "鱼鱼按自己的节奏关心主人，日常说话使用内置模型。";
@@ -83,7 +118,7 @@ public partial class MainWindow
         }
         select.SelectionChanged += (_, _) => {
             if (updating || select.SelectedItem is not ComboBoxItem { Tag: string id }) return;
-            preferences.AgentHarnessId = id; ConfigureAgent(); SaveCompanion(); Refresh();
+            preferences.AgentHarnessId = id; ConfigureAgent(); SaveCompanion(); AddRemoteSettings(); Refresh();
         };
         daily.Click += (_, _) => {
             preferences.AgentDailySpeech = daily.IsChecked == true;

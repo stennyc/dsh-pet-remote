@@ -33,6 +33,7 @@ public sealed class AgentCoordinator : IDisposable
     private volatile bool changingWorkspace;
     private bool authenticationPending;
     private volatile bool powerPaused;
+    private readonly Func<RemoteAgentSettings>? remoteSettings;
     public bool PowerPaused => powerPaused;
     private static readonly JsonSerializerOptions EventJson = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     private long spoken, turnStartSpoken;
@@ -75,9 +76,10 @@ public sealed class AgentCoordinator : IDisposable
     public Func<string, bool, CancellationToken, Task<AgentSpeechBrief>>? SpeechBrief { get; set; }
     public AgentSkillStore Skills => new(root, HarnessCatalog.Get(harnessId), Workspaces.Current);
 
-    public AgentCoordinator(string root, string bridge, string pipe, Func<AgentPermission, CancellationToken, Task<string?>> permission, string? defaultWorkspace = null)
+    public AgentCoordinator(string root, string bridge, string pipe, Func<AgentPermission, CancellationToken, Task<string?>> permission, string? defaultWorkspace = null, Func<RemoteAgentSettings>? remoteSettings = null)
     {
         this.root = Path.GetFullPath(root); this.bridge = Path.GetFullPath(bridge); this.pipe = pipe; this.permission = permission;
+        this.remoteSettings = remoteSettings;
         Workspaces = new(this.root, defaultWorkspace); Wakeups = new(this.root); _ = Worker();
     }
     private void Report(string value, string extra = "") { status = value; detail = extra; Changed?.Invoke(); }
@@ -261,9 +263,13 @@ public sealed class AgentCoordinator : IDisposable
                         }
                     }
                     if (request.Kind == "start_care") initialCare = false;
-                    string fingerprint = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(Skills.Guide())));
-                    string setup = guideFingerprint != fingerprint
-                        ? $"请使用 big-blue-fish 技能。技能已安装于 {Skills.SkillPath}，同目录 persona.md 为当前人设。请重新读取，当前文件中的人设取代本对话以前的鱼鱼人设；空文件表示使用主人已有的Agent设定。读取工具不可用时调用 get_operation_guide 获取内容。让鱼鱼发言时调用 say，普通回答留在 Agent 对话中。\n" : "请继续使用 big-blue-fish 技能处理本事件。\n";
+                    bool remoteHarness = HarnessCatalog.Get(harnessId).IsRemote;
+                    string fingerprint = remoteHarness ? "remote" : Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(Skills.Guide())));
+                    string setup = remoteHarness
+                        ? "远程模式：技能与人设文件在鱼鱼所在机器上，由你调用 get_operation_guide 获取完整技能文本与人设内容（返回的 skillPath/personaPath 为鱼鱼机器上的路径，不要直接读取）。让鱼鱼发言时调用 say；鱼鱼的控制工具全部经 big-blue-fish MCP 提供，截图是鱼鱼运行机器的屏幕。\n"
+                        : (guideFingerprint != fingerprint
+                            ? $"请使用 big-blue-fish 技能。技能已安装于 {Skills.SkillPath}，同目录 persona.md 为当前人设。请重新读取，当前文件中的人设取代本对话以前的鱼鱼人设；空文件表示使用主人已有的Agent设定。读取工具不可用时调用 get_operation_guide 获取内容。让鱼鱼发言时调用 say，普通回答留在 Agent 对话中。\n"
+                            : "请继续使用 big-blue-fish 技能处理本事件。\n");
                     string text = "来源：蓝色大肥鱼桌宠软件\n" + setup + "事件：" + request.Kind + "\n本地时间：" + DateTimeOffset.Now.ToString("O")
                         + "\n当前模式：" + JsonSerializer.Serialize(mode) + "\n事件内容：" + JsonSerializer.Serialize(payload, EventJson);
                     text += mode.Puppet && !mode.DailyCare
@@ -386,27 +392,66 @@ public sealed class AgentCoordinator : IDisposable
             }
             if (Connected) return;
             var harness = HarnessCatalog.Get(harnessId);
-            var adapters = new AgentAdapterStore(root);
-            string executable = adapters.FindExecutable(harness) ?? (harness.Id == "antigravity" ? "" : throw new IOException(HarnessDesktopLocator.NotFoundMessage(harness)));
-            if (!File.Exists(bridge)) throw new IOException("安装包缺少内部 MCP 组件，请重新安装完整标准版。");
-            ExecutablePath = executable;
-            Workspaces.EnsureCurrent(); Workspaces.Open(Workspaces.Current);
-            var skills = Skills; skills.Install();
-            var command = await adapters.Resolve(harness, executable, token, s => Report(s));
-            if (harness.Id == "antigravity") executable = command.Path;
-            ExecutablePath = executable;
-            token.ThrowIfCancellationRequested();
-            var start = AgentProcess.StartInfo(command.Path, command.Arguments, skills.Workspace);
-            // The actual installed CLI is preferred by adapters when they spawn it.
-            start.Environment["PATH"] = Path.GetDirectoryName(executable) + Path.PathSeparator + HarnessEnvironment.SearchPath;
-            if (harness.Id == "codex") start.Environment["CODEX_PATH"] = executable;
-            // The desktop application's Electron binary runs the bundled CLI only in Node mode.
-            if (harness.DesktopBundle != null) start.Environment["ELECTRON_RUN_AS_NODE"] = "1";
-            if (harness.Id == "antigravity" && AgentAdapterStore.AntigravityHelper(command.Path) is { } helper)
-                start.Environment["ANTIGRAVITY_HARNESS_PATH"] = helper;
-            DiagnosticLog.Write(DiagnosticEvent.AgentConnecting, kind: harness.Id, directory: skills.Workspace);
-            Report("正在启动 " + harness.Name + "…");
-            var client = CreateConnection(start);
+            AcpConnection client;
+            string workspace, identity;
+            object[] servers;
+            ProcessStartInfo? localStart = null;
+            string localExecutable = "";
+            if (harness.IsRemote)
+            {
+                // docs/REMOTE-ACP-PROTOCOL.md: no local spawn, local bridge, or local workspace prep.
+                // Skills stay local; the guide and persona reach the remote agent through
+                // get_operation_guide on the MCP reverse channel.
+                var remote = remoteSettings?.Invoke() ?? throw new IOException("尚未配置远程连接：请在设置中填写远程端点。");
+                if (remote.SshMode)
+                {
+                    identity = "ssh:" + remote.SshHost.Trim() + " " + harness.RemoteCommand;
+                    client = AcpConnection.ForSsh(remote.SshHost.Trim(), harness.RemoteCommand!, HandlePermission);
+                }
+                else
+                {
+                    if (string.IsNullOrWhiteSpace(remote.EndpointUrl)) throw new IOException("尚未配置远程端点：请填写 WSS 端点（或改用 SSH 主机）。");
+                    identity = remote.EndpointUrl.Trim();
+                    client = await AcpConnection.ForRemote(remote.EndpointUrl.Trim(), remote.Token, HandlePermission);
+                }
+                if (string.IsNullOrWhiteSpace(remote.McpUrl) || string.IsNullOrWhiteSpace(remote.Token))
+                    throw new IOException("远程 MCP 回调端点未完整配置（RemoteMcpUrl 与 Token），远端 Agent 将无法让鱼鱼说话。");
+                var shim = remote.SplitShim();
+                servers = [new { name = "big-blue-fish", command = shim.Command, args = shim.Args,
+                    env = new[] { new { name = "BBF_MCP_URL", value = remote.McpUrl.Trim() }, new { name = "BBF_MCP_TOKEN", value = remote.Token.Trim() } } }];
+                workspace = string.IsNullOrWhiteSpace(remote.Cwd) ? "." : remote.Cwd.Trim();
+                ExecutablePath = identity;
+                client = Wire(client);
+                DiagnosticLog.Write(DiagnosticEvent.AgentConnecting, kind: harness.Id, directory: workspace);
+                Report("正在连接远程 " + harness.Name + "…");
+            }
+            else
+            {
+                var adapters = new AgentAdapterStore(root);
+                string executable = adapters.FindExecutable(harness) ?? (harness.Id == "antigravity" ? "" : throw new IOException(HarnessDesktopLocator.NotFoundMessage(harness)));
+                if (!File.Exists(bridge)) throw new IOException("安装包缺少内部 MCP 组件，请重新安装完整标准版。");
+                Workspaces.EnsureCurrent(); Workspaces.Open(Workspaces.Current);
+                var skills = Skills; skills.Install();
+                var command = await adapters.Resolve(harness, executable, token, s => Report(s));
+                if (harness.Id == "antigravity") executable = command.Path;
+                token.ThrowIfCancellationRequested();
+                localStart = AgentProcess.StartInfo(command.Path, command.Arguments, skills.Workspace);
+                // The actual installed CLI is preferred by adapters when they spawn it.
+                localStart.Environment["PATH"] = Path.GetDirectoryName(executable) + Path.PathSeparator + HarnessEnvironment.SearchPath;
+                if (harness.Id == "codex") localStart.Environment["CODEX_PATH"] = executable;
+                // The desktop application's Electron binary runs the bundled CLI only in Node mode.
+                if (harness.DesktopBundle != null) localStart.Environment["ELECTRON_RUN_AS_NODE"] = "1";
+                if (harness.Id == "antigravity" && AgentAdapterStore.AntigravityHelper(command.Path) is { } helper)
+                    localStart.Environment["ANTIGRAVITY_HARNESS_PATH"] = helper;
+                localExecutable = executable;
+                identity = executable;
+                workspace = skills.Workspace;
+                ExecutablePath = executable;
+                servers = [new { name = "big-blue-fish", command = bridge, args = new[] { "--pipe", pipe }, env = Array.Empty<object>() }];
+                DiagnosticLog.Write(DiagnosticEvent.AgentConnecting, kind: harness.Id, directory: workspace);
+                Report("正在启动 " + harness.Name + "…");
+                client = CreateConnection(localStart);
+            }
             try
             {
                 await client.Initialize(token);
@@ -433,13 +478,14 @@ public sealed class AgentCoordinator : IDisposable
                         Report("正在认证 · " + harness.Name, "正在通过官方组件认证；如浏览器打开，请完成登录。可用取消当前请求停止等待。");
                         if (methodChoice.Type == "terminal")
                         {
+                            if (localStart == null) throw new IOException("远程 Agent 不支持终端登录；请先在远端主机完成登录。");
                             connection = null; await client.DisposeAsync();
                             using var loginDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
                             loginDeadline.CancelAfter(TimeSpan.FromMinutes(5));
-                            var loginBase = methodChoice.ReplaceArguments ? AgentProcess.StartInfo(command.Path, [], skills.Workspace) : start;
-                            foreach (var pair in start.Environment) loginBase.Environment[pair.Key] = pair.Value;
+                            var loginBase = methodChoice.ReplaceArguments ? AgentProcess.StartInfo(localExecutable, [], workspace) : localStart;
+                            foreach (var pair in localStart.Environment) loginBase.Environment[pair.Key] = pair.Value;
                             await AgentTerminalLogin.Run(loginBase, methodChoice, loginDeadline.Token);
-                            client = CreateConnection(start); await client.Initialize(token);
+                            client = CreateConnection(localStart); await client.Initialize(token);
                         }
                         else await client.Request("authenticate", new { methodId = selected }, token, TimeSpan.FromMinutes(5));
                         var authenticated = await client.Request(method, parameters, token);
@@ -447,8 +493,7 @@ public sealed class AgentCoordinator : IDisposable
                         return authenticated;
                     }
                 }
-                object[] servers = [new { name = "big-blue-fish", command = bridge, args = new[] { "--pipe", pipe }, env = Array.Empty<object>() }];
-                string stateFile = Workspaces.SessionPath(harnessId, skills.Workspace);
+                string stateFile = Workspaces.SessionPath(harnessId, workspace);
                 AgentSession? saved = null;
                 try { saved = JsonSerializer.Deserialize<AgentSession>(File.ReadAllText(stateFile)); }
                 catch (Exception e) when (e is IOException or JsonException) { }
@@ -457,13 +502,13 @@ public sealed class AgentCoordinator : IDisposable
                     && resumeCapability.ValueKind is JsonValueKind.Object or JsonValueKind.True;
                 RestoresSessions = load || resume;
                 sessionId = "";
-                if (saved != null && string.Equals(saved.Executable, executable, AgentWorkspaceStore.PathComparison)
-                    && string.Equals(saved.Workspace, skills.Workspace, AgentWorkspaceStore.PathComparison) && RestoresSessions)
+                if (saved != null && string.Equals(saved.Executable, identity, AgentWorkspaceStore.PathComparison)
+                    && string.Equals(saved.Workspace, workspace, AgentWorkspaceStore.PathComparison) && RestoresSessions)
                 {
                     Report("正在恢复上次的鱼鱼对话…");
                     try
                     {
-                        var restored = await SessionRequest(resume ? "session/resume" : "session/load", new { sessionId = saved.SessionId, cwd = skills.Workspace, mcpServers = servers });
+                        var restored = await SessionRequest(resume ? "session/resume" : "session/load", new { sessionId = saved.SessionId, cwd = workspace, mcpServers = servers });
                         token.ThrowIfCancellationRequested();
                         sessionId = saved.SessionId;
                     }
@@ -474,11 +519,11 @@ public sealed class AgentCoordinator : IDisposable
                 {
                     if (saved != null) Wakeups.Clear(harnessId, saved.SessionId);
                     Report("正在建立鱼鱼专用对话…");
-                    var result = await SessionRequest("session/new", new { cwd = skills.Workspace, mcpServers = servers });
+                    var result = await SessionRequest("session/new", new { cwd = workspace, mcpServers = servers });
                     token.ThrowIfCancellationRequested();
                     string createdSession = result.GetProperty("sessionId").GetString() ?? throw new IOException("Agent 未返回对话编号。");
                     if (createdSession.Length == 0) throw new IOException("Agent 返回了空对话编号。");
-                    AtomicText.Write(stateFile, JsonSerializer.Serialize(new AgentSession(createdSession, executable, skills.Workspace)));
+                    AtomicText.Write(stateFile, JsonSerializer.Serialize(new AgentSession(createdSession, identity, workspace)));
                     sessionId = createdSession;
                     guideFingerprint = null;
                 }
@@ -491,9 +536,10 @@ public sealed class AgentCoordinator : IDisposable
         }
         finally { connecting.Release(); }
     }
-    private AcpConnection CreateConnection(ProcessStartInfo start)
+    private AcpConnection CreateConnection(ProcessStartInfo start) => Wire(new AcpConnection(start, HandlePermission));
+    private AcpConnection Wire(AcpConnection client)
     {
-        var client = new AcpConnection(start, HandlePermission); connection = client;
+        connection = client;
         client.SessionStateReceived += data => { if (connection == client) { Configuration.Read(data); CurrentModel = Configuration.Model; Changed?.Invoke(); } };
         client.Notification += (method, data) => {
             if (connection != client) return;

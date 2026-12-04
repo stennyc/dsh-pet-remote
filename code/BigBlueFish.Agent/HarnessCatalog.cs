@@ -8,8 +8,14 @@ public sealed record HarnessDefinition(string Id, string Name, string[] Commands
     /// <summary>Entry script of a CLI that ships inside an installed desktop application, relative to its app.asar.</summary>
     public string? DesktopBundle { get; init; }
 
-    public string? FindExecutable() => Commands.Select(c => HarnessCatalog.FindExecutable(c)).FirstOrDefault(p => p != null)
-        ?? (DesktopBundle == null ? null : HarnessDesktopLocator.Find(DesktopBundle));
+    /// <summary>Remote ACP link (docs/REMOTE-ACP-PROTOCOL.md): the CLI command executed on the remote host.</summary>
+    public string? RemoteCommand { get; init; }
+    public bool IsRemote => RemoteCommand != null;
+
+    public string? FindExecutable() => !IsRemote
+        ? (Commands.Select(c => HarnessCatalog.FindExecutable(c)).FirstOrDefault(p => p != null)
+            ?? (DesktopBundle == null ? null : HarnessDesktopLocator.Find(DesktopBundle)))
+        : null;
 }
 
 public static class HarnessCatalog
@@ -22,6 +28,8 @@ public static class HarnessCatalog
         new("dsh", "DeepSeek Harness", ["dsh"], ["--profile", "acp"], "https://github.com/deepseek-ai/deepseek-harness"),
         new("dsh-desktop", "DeepSeek Harness Desktop", [], ["--profile", "acp"], "https://github.com/deepseek-ai/deepseek-harness")
         { DesktopBundle = "dsh/node_modules/@deepseek-ai/dsh/lib/bin.js" },
+        new("dsh-remote", "DeepSeek Harness（远程）", [], [], "https://github.com/deepseek-ai/deepseek-harness")
+        { RemoteCommand = "dsh --profile acp" },
         new("kimi", "Kimi Code", ["kimi"], ["acp"], "https://moonshotai.github.io/kimi-cli", ".agents/skills"),
         new("qwen", "Qwen Code", ["qwen"], ["--acp"], "https://qwenlm.github.io/qwen-code-docs", ".qwen/skills"),
         new("antigravity", "Antigravity CLI", ["agy", "agy_acp_server"], [], "https://antigravity.google/docs/cli/overview/", ".agents/skills"),
@@ -37,6 +45,8 @@ public static class HarnessCatalog
         new("devin", "Devin CLI", ["devin"], ["acp"], "https://docs.devin.ai/cli"),
         new("grok", "Grok Build", ["grok"], ["agent", "stdio"], "https://docs.x.ai/build/overview"),
         new("hermes", "Hermes Agent", ["hermes"], ["acp"], "https://hermes-agent.nousresearch.com/docs", ".agents/skills"),
+        new("hermes-remote", "Hermes Agent（远程）", [], [], "https://hermes-agent.nousresearch.com/docs", ".agents/skills")
+        { RemoteCommand = "hermes acp" },
         new("openclaw", "OpenClaw", ["openclaw"], ["acp"], "https://docs.openclaw.ai/cli/acp"),
         new("minimax", "MiniMax Code", ["mcode"], ["acp"], "https://www.npmjs.com/package/@minimax-ai/code")
     ];

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -21,6 +21,15 @@ internal sealed class CompanionPreferences
     public bool AgentDailySpeech { get; set; }
     public bool AgentRespondToClick { get; set; }
     public bool AgentRespondToDrag { get; set; }
+    // Remote ACP link (docs/REMOTE-ACP-PROTOCOL.md); used only when AgentHarnessId is a remote entry.
+    public string RemoteEndpointUrl { get; set; } = "";
+    public string RemoteSshHost { get; set; } = "";
+    public string RemoteToken { get; set; } = "";
+    public string RemoteCwd { get; set; } = "";
+    public string RemoteMcpUrl { get; set; } = "";
+    public string RemoteMcpShim { get; set; } = "";
+    public int RemoteMcpPort { get; set; } = 9743;
+    public bool RemoteMcpPublic { get; set; }
     public bool ChatLogShowAll { get; set; }
     // Old UI/animation helpers use this internal alias. Legacy MCP settings do not turn on a new CLI connection.
     [JsonIgnore] public bool McpEnabled { get => AgentEnabled; set => AgentEnabled = value; }

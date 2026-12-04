@@ -7,10 +7,13 @@ namespace BigBlueFish.Agent;
 public sealed record AgentPermission(string Title, string Detail, IReadOnlyList<AgentPermissionOption> Options, string Kind = "", string[]? Paths = null);
 public sealed record AgentPermissionOption(string Id, string Name, string Kind);
 
-/// <summary>ACP v1 over an owned UTF-8 JSON-RPC stdio process. Text notifications never execute pet actions.</summary>
+/// <summary>
+/// ACP v1 over an owned UTF-8 JSON-RPC pipe (stdio process, SSH-piped process, or a
+/// bbf-remote WSS bridge). Text notifications never execute pet actions.
+/// </summary>
 public sealed class AcpConnection : IAsyncDisposable
 {
-    private readonly Process process;
+    private readonly IAcpTransport transport;
     private readonly CancellationTokenSource stop = new();
     private readonly SemaphoreSlim write = new(1, 1);
     private readonly ConcurrentDictionary<string, TaskCompletionSource<JsonElement>> pending = new();
@@ -21,7 +24,6 @@ public sealed class AcpConnection : IAsyncDisposable
     private int disposed;
     private string errorTail = "";
     private readonly object errorGate = new();
-    private readonly ProcessOwnership ownership;
     private readonly bool terminalAuthentication;
     public JsonElement Capabilities { get; private set; }
     public bool SupportsImages => Capabilities.TryGetProperty("promptCapabilities", out var prompt)
@@ -29,20 +31,35 @@ public sealed class AcpConnection : IAsyncDisposable
     public AgentAuthenticationMethod[] AuthenticationMethods { get; private set; } = [];
     public string AgentName { get; private set; } = "Agent";
     public string AgentVersion { get; private set; } = "";
-    public bool Alive => !stop.IsCancellationRequested && !process.HasExited;
+    public bool Alive => !stop.IsCancellationRequested && transport.Alive;
     public event Action<string, JsonElement>? Notification;
     public event Action<JsonElement>? SessionStateReceived;
     public event Action<string>? Disconnected;
-    public string DiagnosticTail { get { lock (errorGate) return errorTail; } }
+    public string DiagnosticTail { get { lock (errorGate) { string tail = errorTail; if (transport is { DiagnosticTail: { Length: > 0 } wsTail }) tail += wsTail; return tail; } } }
 
+    /// <summary>Local harness: the pet owns the CLI process (or its SSH pipe, via the SSH transport).</summary>
     public AcpConnection(ProcessStartInfo start, Func<AgentPermission, CancellationToken, Task<string?>> permission)
+        : this(new AcpProcessTransport(start), permission)
+    {
+    }
+
+    /// <summary>Remote harness, option A (docs/REMOTE-ACP-PROTOCOL.md): ACP over a WSS bridge on the remote host.</summary>
+    public static async Task<AcpConnection> ForRemote(string endpoint, string? token, Func<AgentPermission, CancellationToken, Task<string?>> permission)
+    {
+        var transport = await AcpWebSocketTransport.Connect(endpoint, token);
+        return new AcpConnection(transport, permission);
+    }
+
+    /// <summary>Remote harness, option B (docs/REMOTE-ACP-PROTOCOL.md §6): the stdio pipe runs through ssh.</summary>
+    public static AcpConnection ForSsh(string host, string remoteCommand, Func<AgentPermission, CancellationToken, Task<string?>> permission)
+        => new(AcpProcessTransport.Ssh(host, remoteCommand), permission);
+
+    private AcpConnection(IAcpTransport transport, Func<AgentPermission, CancellationToken, Task<string?>> permission, bool? terminalAuthentication = null)
     {
         this.permission = permission;
-        terminalAuthentication = AgentTerminalLogin.CanLaunch(start);
-        process = new Process { StartInfo = start };
-        if (!process.Start()) throw new IOException("未能启动 Agent。");
-        ownership = new ProcessOwnership(process);
-        errors = DrainErrors();
+        this.transport = transport;
+        this.terminalAuthentication = terminalAuthentication ?? transport.TerminalAuthentication;
+        errors = transport is AcpProcessTransport process ? process.DrainStandardError(stop.Token, RememberError) : Task.CompletedTask;
         reader = Read();
     }
 
@@ -98,8 +115,7 @@ public sealed class AcpConnection : IAsyncDisposable
         await write.WaitAsync(token);
         try
         {
-            await process.StandardInput.WriteLineAsync(JsonSerializer.Serialize(message).AsMemory(), token);
-            await process.StandardInput.FlushAsync(token);
+            await transport.WriteLine(JsonSerializer.Serialize(message), token);
         }
         finally { write.Release(); }
     }
@@ -113,7 +129,7 @@ public sealed class AcpConnection : IAsyncDisposable
             var buffer = new char[8192]; var line = new System.Text.StringBuilder();
             while (!stop.IsCancellationRequested)
             {
-                int count = await process.StandardOutput.ReadAsync(buffer.AsMemory(), stop.Token);
+                int count = await transport.ReadChars(buffer.AsMemory(), stop.Token);
                 if (count == 0) break;
                 for (int i = 0; i < count; i++)
                 {
@@ -200,16 +216,6 @@ public sealed class AcpConnection : IAsyncDisposable
         }
     }
 
-    private async Task DrainErrors()
-    {
-        try
-        {
-            var buffer = new char[2048]; int n;
-            while ((n = await process.StandardError.ReadAsync(buffer.AsMemory(), stop.Token)) > 0) RememberError(new string(buffer, 0, n));
-        }
-        catch (OperationCanceledException) { }
-        catch (IOException) { }
-    }
     private void RememberError(string value)
     {
         lock (errorGate) { errorTail += value; if (errorTail.Length > 2048) errorTail = errorTail[^2048..]; }
@@ -218,11 +224,8 @@ public sealed class AcpConnection : IAsyncDisposable
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0) return;
         stop.Cancel();
-        try { process.StandardInput.Close(); } catch (Exception) { }
-        try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch (Exception) { }
-        ownership.Dispose();
-        try { await Task.WhenAll(reader, errors).WaitAsync(TimeSpan.FromSeconds(3)); } catch (Exception) { }
-        process.Dispose();
+        try { await transport.DisposeAsync(); } catch { }
+        try { await Task.WhenAll(reader, errors).WaitAsync(TimeSpan.FromSeconds(3)); } catch { }
     }
 }
 

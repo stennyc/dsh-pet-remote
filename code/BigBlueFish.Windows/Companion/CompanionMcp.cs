@@ -100,6 +100,7 @@ public partial class MainWindow
     {
         UpdateAgentPowerPolicy();
         agent?.Configure(preferences.AgentHarnessId, new(preferences.AgentEnabled, preferences.PuppetMode, preferences.AgentDailySpeech));
+        RefreshRemoteMcpEndpoint();
         if (!AgentDailyActive) nextWarmup = DateTime.MinValue;
     }
     private bool agentLoading;
@@ -137,7 +138,9 @@ public partial class MainWindow
         {
             var coordinator = new AgentCoordinator(Path.Combine(Environment.CurrentDirectory, "agent"),
                 Path.Combine(AppContext.BaseDirectory, "BigBlueFish.Mcp.exe"), agentPipe, RequestAgentPermission,
-                App.Args.Contains("--test-mode") ? Path.Combine(Environment.CurrentDirectory, "agent-test-workspace") : null);
+                App.Args.Contains("--test-mode") ? Path.Combine(Environment.CurrentDirectory, "agent-test-workspace") : null,
+                () => new RemoteAgentSettings(preferences.RemoteEndpointUrl, preferences.RemoteSshHost, preferences.RemoteToken,
+                    preferences.RemoteCwd, preferences.RemoteMcpUrl, preferences.RemoteMcpShim, preferences.RemoteMcpPort, preferences.RemoteMcpPublic));
             agent = coordinator;
             coordinator.Notice += notice => Dispatcher.BeginInvoke(() => {
                 if (agent == coordinator && coordinator.CanDisplayNotice(notice) && !companionClosed && !exitAnimation)
@@ -150,10 +153,23 @@ public partial class MainWindow
         ConfigureAgent();
         if (AgentDailyActive) brain.Stop();
     }
+
+    // The remote MCP endpoint (docs/REMOTE-ACP-PROTOCOL.md §4) listens only while a remote
+    // harness is selected and a shared token is configured; it carries the fish's control plane
+    // to the remote agent's mcp-shim.
+    private void RefreshRemoteMcpEndpoint()
+    {
+        if (mcpServer == null) return;
+        var harness = HarnessCatalog.All.FirstOrDefault(h => h.Id == preferences.AgentHarnessId);
+        if (harness is { IsRemote: true } && !string.IsNullOrEmpty(preferences.RemoteToken))
+            mcpServer.StartMcpWebSocket(preferences.RemoteMcpPort, preferences.RemoteMcpPublic, preferences.RemoteToken);
+        else mcpServer.StopMcpWebSocket();
+    }
     private void StopMcp()
     {
         mcpConsentWindow?.Close(); mcpInput?.Close();
         agent?.Dispose(); agent = null;
+        mcpServer?.StopMcpWebSocket();
         mcpServer?.Dispose(); mcpServer = null;
         mcpActions.Clear(); mcpNextSpeech = null;
     }
